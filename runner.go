@@ -244,6 +244,7 @@ type Runner struct {
 	termHeight   int
 	plain        bool       // writer is not a terminal: no live redraw, output printed as it comes
 	ptys         []*os.File // per entry: open pty master, for resizing; guarded by mu
+	waitDelay    time.Duration
 
 	// Lock order: procMu and mu are never held at the same time. procMu is
 	// only held for short, non-blocking work (no writes), so a signal can
@@ -275,6 +276,7 @@ func NewRunner(entries []Entry, writer io.Writer, streamOutput bool) *Runner {
 		StreamOut: streamOutput,
 		colorMap:  colorMap,
 		writer:    writer,
+		waitDelay: time.Second,
 	}
 	r.computeLayout(termSize(writer))
 	return r
@@ -636,7 +638,7 @@ func (r *Runner) Run() bool {
 			c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			// A background child (e.g. "server &") may keep the output open after
 			// the command exits; stop waiting for it after this long.
-			c.WaitDelay = time.Second
+			c.WaitDelay = r.waitDelay
 			lw := &lineWriter{r: r, title: e.Title}
 			var ptmx *os.File
 			var err error
