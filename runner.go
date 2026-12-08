@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -169,13 +170,21 @@ func FormatLabel(title string) string {
 	return title + strings.Repeat(" ", LabelWidth-utf8.RuneCountInString(title))
 }
 
-// GetTerminalWidth returns the terminal width or a default.
-func GetTerminalWidth() int {
-	w, _, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil || w <= 0 {
-		return 80
+// outputTextWidth is how many columns of command output fit on a line of
+// maxWidth after the label and " │ " (see FormatOutputLine). It is also the
+// column count a command's pty reports.
+func outputTextWidth(maxWidth int) int {
+	return max(maxWidth-LabelWidth-3, 10)
+}
+
+// termSize returns the size of w if it is a terminal, else 80x24.
+func termSize(w io.Writer) (width, height int) {
+	if f, ok := w.(*os.File); ok {
+		if tw, th, err := term.GetSize(int(f.Fd())); err == nil && tw > 0 && th > 0 {
+			return tw, th
+		}
 	}
-	return w
+	return 80, 24
 }
 
 // statusLayout returns the status grid shape for n entries in termWidth,
@@ -213,12 +222,7 @@ func FormatOutputLine(title string, line string, maxWidth int, colorIdx int) str
 	label := FormatLabel(title)
 	color := LabelColors[colorIdx%len(LabelColors)]
 	coloredLabel := color + label + ColorReset + " │ "
-	// maxWidth calculation uses the visible width (without escape codes)
-	visiblePrefix := label + " │ "
-	maxLine := maxWidth - utf8.RuneCountInString(visiblePrefix)
-	if maxLine < 10 {
-		maxLine = 10
-	}
+	maxLine := outputTextWidth(maxWidth)
 	// Reset so a colour cut off mid-line doesn't leak into later output.
 	return coloredLabel + truncate(line, maxLine) + ColorReset
 }
@@ -230,6 +234,7 @@ type Runner struct {
 
 	StreamOut    bool
 	OutputLines  []string
+	termWidth    int
 	outputWidth  int
 	statusHeight int // rows for status entries + 1 for divider
 	scrollEnd    int // last row of the output area
@@ -237,7 +242,8 @@ type Runner struct {
 	mu           sync.Mutex
 	writer       io.Writer
 	termHeight   int
-	plain        bool // writer is not a terminal: no live redraw, output printed as it comes
+	plain        bool       // writer is not a terminal: no live redraw, output printed as it comes
+	ptys         []*os.File // per entry: open pty master, for resizing; guarded by mu
 
 	// Lock order: procMu and mu are never held at the same time. procMu is
 	// only held for short, non-blocking work (no writes), so a signal can
@@ -261,24 +267,116 @@ func NewRunner(entries []Entry, writer io.Writer, streamOutput bool) *Runner {
 		colorMap[e.Title] = i
 	}
 	entries = sanitized
-	termW, termH, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil || termW <= 0 || termH <= 0 {
-		termW, termH = 80, 24
+	r := &Runner{
+		Entries:   entries,
+		Statuses:  statuses,
+		procs:     make([]*os.Process, len(entries)),
+		ptys:      make([]*os.File, len(entries)),
+		StreamOut: streamOutput,
+		colorMap:  colorMap,
+		writer:    writer,
 	}
-	// Leave at least one output line and the divider.
-	_, statusRows, _ := statusLayout(len(entries), termW, termH-2)
+	r.computeLayout(termSize(writer))
+	return r
+}
 
-	return &Runner{
-		Entries:      entries,
-		Statuses:     statuses,
-		procs:        make([]*os.Process, len(entries)),
-		StreamOut:    streamOutput,
-		outputWidth:  termW - 2,
-		statusHeight: statusRows + 1, // entries + divider
-		colorMap:     colorMap,
-		writer:       writer,
-		termHeight:   termH,
-		scrollEnd:    max(termH-(statusRows+1), 1),
+// computeLayout sets the screen layout for a w x h terminal. Caller holds
+// mu (or is the only user of r).
+func (r *Runner) computeLayout(w, h int) {
+	w, h = max(w, 2), max(h, 1) // strings.Repeat("─", w-2) must not panic
+	// Leave at least one output line and the divider.
+	_, statusRows, _ := statusLayout(len(r.Entries), w, h-2)
+	r.termWidth = w
+	r.termHeight = h
+	r.outputWidth = w - 2
+	r.statusHeight = statusRows + 1 // entries + divider
+	r.scrollEnd = max(h-r.statusHeight, 1)
+}
+
+// ptySize is the size a command's pty reports: the output area of the
+// screen. Caller holds mu.
+func (r *Runner) ptySize() (rows, cols int) {
+	return r.scrollEnd, outputTextWidth(r.outputWidth)
+}
+
+// setPtySize sets the window size of a pty. Unlike pty.Setsize it doesn't
+// call f.Fd(), which would switch a non-blocking master back to blocking
+// mode and break its read deadlines.
+func setPtySize(f *os.File, rows, cols int) error {
+	ws := struct{ row, col, x, y uint16 }{uint16(rows), uint16(cols), 0, 0}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var errno syscall.Errno
+	err = rc.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
+	})
+	if err != nil {
+		return err
+	}
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// resize adapts the screen to a new w x h terminal: new layout and scroll
+// region, output area and status redrawn, ptys resized, and commands with a
+// pty sent SIGWINCH (they have no controlling terminal, so the kernel won't).
+func (r *Runner) resize(w, h int) {
+	if r.plain {
+		return
+	}
+	r.mu.Lock()
+	r.computeLayout(w, h)
+	var buf strings.Builder
+	// New scroll region, then clear: the old status area may now be inside
+	// the output area, and the terminal may have reflowed the screen.
+	fmt.Fprintf(&buf, "\033[1;%dr\033[2J", r.scrollEnd)
+	// Refill the output area with the latest lines, cut to the new width.
+	lines := r.OutputLines[max(len(r.OutputLines)-r.scrollEnd, 0):]
+	first := r.scrollEnd - len(lines) + 1
+	for i, line := range lines {
+		fmt.Fprintf(&buf, "\033[%d;1H %s%s", first+i, truncate(line, r.outputWidth), ColorReset)
+	}
+	fmt.Fprint(r.writer, buf.String())
+	r.renderStatus(0)
+	rows, cols := r.ptySize()
+	var withPty []int
+	for i, p := range r.ptys {
+		if p != nil {
+			_ = setPtySize(p, rows, cols)
+			withPty = append(withPty, i)
+		}
+	}
+	r.mu.Unlock()
+
+	// Separately from mu (lock order): never signal a reaped command.
+	r.procMu.Lock()
+	for _, i := range withPty {
+		if p := r.procs[i]; p != nil && i < len(r.finished) && !r.finished[i] {
+			_ = syscall.Kill(-p.Pid, syscall.SIGWINCH)
+		}
+	}
+	r.procMu.Unlock()
+}
+
+// watchResize applies terminal resizes (SIGWINCH) until done is closed.
+func (r *Runner) watchResize(done <-chan struct{}) {
+	if r.plain {
+		return
+	}
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, syscall.SIGWINCH)
+	defer signal.Stop(winch)
+	for {
+		select {
+		case <-winch:
+			r.resize(termSize(r.writer))
+		case <-done:
+			return
+		}
 	}
 }
 
@@ -311,7 +409,7 @@ func (r *Runner) resetScrollRegion() {
 
 // printFinalOutput reprints the captured output and final status to the main buffer.
 func (r *Runner) printFinalOutput() {
-	termWidth := GetTerminalWidth()
+	termWidth := r.termWidth
 	// Single blank line between command and output
 	fmt.Fprintf(r.writer, "\n")
 	// Reprint all captured output lines (plain mode already printed them)
@@ -373,7 +471,7 @@ func (r *Runner) renderStatus(frame int) {
 	}
 	var buf strings.Builder
 	startRow := r.termHeight - r.statusHeight + 1
-	termWidth := GetTerminalWidth()
+	termWidth := r.termWidth
 	// Draw divider
 	buf.WriteString(fmt.Sprintf("\033[%d;1H\033[K %s", startRow, strings.Repeat("─", termWidth-2)))
 	// Never draw more rows than were reserved, even if the terminal was resized.
@@ -505,6 +603,13 @@ func (r *Runner) Run() bool {
 		}
 	}()
 
+	// Terminal resize handler (no-op in plain mode).
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		r.watchResize(done)
+	}()
+
 	for i, entry := range r.Entries {
 		wg.Add(1)
 		go func(idx int, e Entry) {
@@ -539,11 +644,25 @@ func (r *Runner) Run() bool {
 			case r.StreamOut && !r.plain:
 				// pty on stdout+stderr so commands emit colour as if on a terminal
 				var tty *os.File
-				if ptmx, tty, err = openPty(); err == nil {
-					c.Stdout, c.Stderr = tty, tty
+				var perr error
+				if ptmx, tty, perr = openPty(); perr != nil {
+					// No pty (e.g. out of ptys): still run the command, on pipes.
+					r.mu.Lock()
+					r.emitOutput(e.Title, "no pty, using pipes: "+perr.Error())
+					r.mu.Unlock()
+					ptmx = nil
+					c.Stdout, c.Stderr = lw, lw
 					err = c.Start()
-					tty.Close() // only the child holds it now, so reads end when it exits
+					break
 				}
+				r.mu.Lock()
+				rows, cols := r.ptySize()
+				_ = setPtySize(ptmx, rows, cols)
+				r.ptys[idx] = ptmx // resize keeps it sized from now on
+				r.mu.Unlock()
+				c.Stdout, c.Stderr = tty, tty
+				err = c.Start()
+				tty.Close() // only the child holds it now, so reads end when it exits
 			case r.StreamOut:
 				c.Stdout, c.Stderr = lw, lw // same writer: exec serialises the writes
 				err = c.Start()
@@ -553,7 +672,7 @@ func (r *Runner) Run() bool {
 			}
 			if err != nil {
 				if ptmx != nil {
-					ptmx.Close()
+					r.closePty(idx, ptmx)
 				}
 				r.procMu.Lock()
 				r.finished[idx] = true
@@ -597,7 +716,7 @@ func (r *Runner) Run() bool {
 					ptmx.SetReadDeadline(time.Now())
 				}
 				<-copied
-				ptmx.Close()
+				r.closePty(idx, ptmx)
 			}
 			lw.flush()
 			if errors.Is(err, exec.ErrWaitDelay) {
@@ -635,9 +754,20 @@ func (r *Runner) Run() bool {
 	return true
 }
 
-// openPty opens a pty whose master side supports read deadlines, so a
+// closePty stops resizing entry idx's pty, then closes it.
+func (r *Runner) closePty(idx int, ptmx *os.File) {
+	r.mu.Lock()
+	r.ptys[idx] = nil
+	r.mu.Unlock()
+	ptmx.Close()
+}
+
+// openPty opens a pty; a variable so tests can make it fail.
+var openPty = openPtyPair
+
+// openPtyPair opens a pty whose master side supports read deadlines, so a
 // background child holding the pty open can't block us forever.
-func openPty() (ptmx, tty *os.File, err error) {
+func openPtyPair() (ptmx, tty *os.File, err error) {
 	p, tty, err := pty.Open()
 	if err != nil {
 		return nil, nil, err
@@ -645,10 +775,12 @@ func openPty() (ptmx, tty *os.File, err error) {
 	defer p.Close()
 	// A non-blocking fd goes through Go's poller, which is what makes deadlines work.
 	fd, err := syscall.Dup(int(p.Fd()))
-	if err == nil {
-		err = syscall.SetNonblock(fd, true)
-	}
 	if err != nil {
+		tty.Close()
+		return nil, nil, err
+	}
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		syscall.Close(fd)
 		tty.Close()
 		return nil, nil, err
 	}
