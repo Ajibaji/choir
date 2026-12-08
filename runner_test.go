@@ -83,9 +83,13 @@ func TestRenderCalledOnStatusChange(t *testing.T) {
 
 func TestCommandsRunInParallel(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewRunner(entriesFrom("sleep 0.5", "sleep 0.5"), &buf, false)
+	r := NewRunner(entriesFrom("sleep 0.3", "sleep 0.3", "sleep 0.3"), &buf, false)
+	start := time.Now()
 	if !r.Run() {
 		t.Fatal("expected success")
+	}
+	if elapsed := time.Since(start); elapsed >= 800*time.Millisecond {
+		t.Fatalf("commands did not run in parallel: elapsed %v", elapsed)
 	}
 }
 
@@ -472,7 +476,7 @@ func TestStreamOutputOrderedByTime(t *testing.T) {
 
 // --- Output appears exactly once ---
 
-func TestOutputLineAppearsOnce(t *testing.T) {
+func TestOutputLineLiveAndReprinted(t *testing.T) {
 	var buf bytes.Buffer
 	entries := []Entry{{Title: "Test", Command: "echo hello"}}
 	r := NewRunner(entries, &buf, true)
@@ -571,11 +575,12 @@ func TestBackgroundChildDoesNotBlock(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			r := NewRunner(entriesFrom("sleep 5 & echo started"), io.Discard, stream)
 			r.plain = plain
+			r.waitDelay = 100 * time.Millisecond
 			start := time.Now()
 			if !r.Run() {
 				t.Fatalf("expected success (plain=%v stream=%v)", plain, stream)
 			}
-			if d := time.Since(start); d > 3*time.Second {
+			if d := time.Since(start); d > time.Second {
 				t.Fatalf("waited %v for background child (plain=%v stream=%v)", d, plain, stream)
 			}
 		}

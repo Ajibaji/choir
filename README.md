@@ -2,7 +2,15 @@
 
 A CLI utility that runs multiple shell commands in parallel with live status updates.
 
+Choir is Unix-only (macOS/Linux). It uses process groups and pseudo-terminals.
+
 ## Installation
+
+```bash
+go install github.com/aarjomandkhah/choir@latest
+```
+
+Or build locally:
 
 ```bash
 go build -o choir .
@@ -21,8 +29,9 @@ choir [flags] <command1> [command2] ...
 | `-o`, `--output` | Stream stdout from commands (stderr is always shown) |
 | `-t`, `--template` | Command template with `%%` placeholder for piped input |
 | `-h`, `--help` | Show usage |
+| `--` | End option parsing; remaining arguments are commands |
 
-Exit code: `0` if every command succeeded, `1` if any failed, `130` if interrupted with Ctrl-C.
+Options may use `--flag=value` or `-t=value` forms. Short flags can be combined; for example, `-oh` combines output and help. In a cluster, `-t` must be last, as it consumes the next argument: `-ot 'echo %%'`.
 
 ### Custom Titles
 
@@ -32,11 +41,11 @@ Assign a custom title to any command using the `title::command` syntax:
 choir "Build::make build" "Test::go test ./..." "Lint::golangci-lint run"
 ```
 
-Titles must be unique. If no title is provided, the command itself is used as the title.
+Titles must be unique. If no title is provided, the command itself is used as the title. Only the first `::` splits, so a command that contains `::` needs a title: `"Dump::perl -MData::Dumper -e 1"`.
 
-Only the first `::` splits, so a command that contains `::` needs a title: `"Dump::perl -MData::Dumper -e 1"`. The same applies to templates. Piped values are never split.
+Empty titles and empty or whitespace-only commands are rejected.
 
-Commands run without a terminal to prompt on, so anything that asks for input (an `ssh` host key, a `sudo` password) fails instead of hanging. If a command leaves a background job running (`server &`), choir stops waiting for its output one second after the command itself exits.
+Input lines are trimmed and blank lines are skipped. With a title template, `{cmd}` transforms the input once to form the title and once to form the command.
 
 ### Output Streaming
 
@@ -47,6 +56,14 @@ choir -o "Build::make build" "Test::go test -v ./..."
 ```
 
 Output lines are labelled with colour-coded command titles and displayed in real-time order.
+
+For `-o`, choir gives each command a pseudo-terminal (pty) sized to the output column. The pty is resized when the terminal window changes. If no pty is available, choir falls back to pipes.
+
+Command stdin is not the pty. It is `/dev/null`, so prompts fail instead of hanging. A command that needs the terminal size should read the output side of the pty with `stty size <&1` (for example, `stty size <&1`), not stdin.
+
+### Escape and Colour Handling
+
+Control and escape sequences in output are stripped. When `-o` is used in a terminal, SGR colour sequences are kept. On a pipe or redirected output, no terminal escape sequences or colour are emitted.
 
 ### Templates
 
@@ -60,11 +77,9 @@ cat servers.txt | choir --template "ssh %% 'uptime'"
 echo -e "fmt\nvet\ntest" | choir -t "go %% ./..."
 ```
 
-Each piped line becomes both the command title and the `%%` substitution.
+The template value is shell-quoted, so spaces and special characters stay literal. Piped values are never split at `::`.
 
-The value is shell-quoted, so spaces and special characters stay literal. Don't wrap `%%` in quotes yourself.
-
-Use `{command}%%` to insert the output of `command <value>` instead, e.g. `{basename}%%`. A custom title works too:
+Use `{command}%%` to insert the output of `command <value>`, for example `{basename}%%`. A custom title works too:
 
 ```bash
 ls src/*.go | choir -t "{basename}%%::gofmt -l %%"
@@ -75,6 +90,14 @@ Templates can be combined with other flags:
 ```bash
 ls *.json | choir -o -t "jq '.' %%"
 ```
+
+If a template is provided, piped input is required; an empty or whitespace-only title or command after expansion is rejected.
+
+## Shell Behaviour
+
+Commands run through `sh` (`/bin/sh`), not `$SHELL`. Aliases and shell functions from your interactive shell are therefore unavailable.
+
+Anything that asks for input, such as an SSH host-key prompt or a sudo password, fails rather than hanging. If a command leaves a background job running (for example, `server &`), choir stops waiting for its output shortly after the command itself exits.
 
 ## Display
 
@@ -87,20 +110,24 @@ Test                                              ❌
 Lint                                              ⠹
 ```
 
-- Commands are listed with their status on the right at column 50
+- Commands are listed with their status on the right
 - Long titles are cut to fit the column
 - Status indicators: spinner (running), ✅️ (success), ❌ (failure)
-- Output labels are padded to 20 characters and colour-coded per command
-- The display overwrites in place — scrollback only shows the final state
-- When stdout is not a terminal (a file, a pipe, CI), output lines are printed whole and without colour as they arrive, and the status list is printed once at the end
+- Output labels are padded and colour-coded per command
+- The display overwrites in place; scrollback contains only the final state
+- When stdout is not a terminal, output lines are printed whole and without colour as they arrive, and the status list is printed once at the end
 - The final reprint keeps only the last 1000 output lines
 
 ## Exit Code
 
-Exits `0` if all commands succeed, `1` if any command fails.
+- `0`: all commands succeeded
+- `1`: any command failed or argument/template validation failed
+- `130`: interrupted by Ctrl-C, SIGTERM, SIGHUP, or SIGQUIT
 
 ## Development
 
 ```bash
-go test -v -timeout 10s
+gofmt -l .
+go vet ./...
+go test -race -v -timeout 30s ./...
 ```
