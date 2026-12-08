@@ -237,8 +237,16 @@ type Runner struct {
 	mu           sync.Mutex
 	writer       io.Writer
 	termHeight   int
-	procs        []*os.Process // per entry, for cleanup
-	plain        bool          // writer is not a terminal: no live redraw, output printed as it comes
+	plain        bool // writer is not a terminal: no live redraw, output printed as it comes
+
+	// Lock order: procMu and mu are never held at the same time. procMu is
+	// only held for short, non-blocking work (no writes), so a signal can
+	// always kill commands even while mu is held by a write to a slow or
+	// blocked writer.
+	procMu   sync.Mutex
+	procs    []*os.Process // per entry, for cleanup; guarded by procMu
+	finished []bool        // per entry: reaped or never started; guarded by procMu
+	stopping bool          // a stop signal arrived; guarded by procMu
 }
 
 // NewRunner creates a Runner for the given entries.
@@ -398,22 +406,72 @@ func (r *Runner) emitOutput(title string, line string) {
 	fmt.Fprintf(r.writer, "\033[%d;1H\n\033[K %s", r.scrollEnd, formatted)
 }
 
+// stopSignals are the signals that stop all commands. Commands run in their
+// own session, so a terminal hang-up never reaches them: choir must pass it on.
+var stopSignals = []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
+// stop kills every command still running and stops new launches. Safe to
+// call repeatedly: a repeat signal just re-kills what is still running.
+func (r *Runner) stop() {
+	r.procMu.Lock()
+	r.stopping = true
+	var victims []int
+	// Kill only commands not yet reaped: a reaped command's PID may already
+	// belong to an unrelated process.
+	for i, done := range r.finished {
+		if done {
+			continue
+		}
+		victims = append(victims, i)
+		if p := r.procs[i]; p != nil {
+			_ = syscall.Kill(-p.Pid, syscall.SIGKILL) // whole process group
+		}
+		// Not started yet (or not stored yet): its goroutine sees stopping
+		// and kills or skips it.
+	}
+	r.procMu.Unlock()
+
+	// Statuses are display state, under mu; this may wait for a slow writer,
+	// but the kill above has already happened.
+	r.mu.Lock()
+	for _, i := range victims {
+		if r.Statuses[i] == StatusRunning {
+			r.Statuses[i] = StatusKilled
+		}
+	}
+	r.renderStatus(0)
+	r.mu.Unlock()
+}
+
 // Run executes all commands in parallel. Returns true if all succeeded.
 func (r *Runner) Run() bool {
 	var wg sync.WaitGroup
 
-	// Handle SIGINT/SIGTERM for clean shutdown
+	r.procMu.Lock()
+	r.finished = make([]bool, len(r.Entries))
+	r.stopping = false
+	r.procMu.Unlock()
+
+	// Keep stop signals captured until Run returns, so a repeat Ctrl-C can't
+	// kill choir with the default action and orphan commands.
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, stopSignals...)
+	defer signal.Stop(sigCh)
 
 	r.mu.Lock()
 	r.setupScrollRegion()
 	r.renderStatus(0)
 	r.mu.Unlock()
 
-	// Spinner ticker
+	// Background goroutines (spinner, signal handler); joined before the
+	// final render so nothing redraws over the main screen.
+	var bg sync.WaitGroup
 	done := make(chan struct{})
+
+	// Spinner ticker
+	bg.Add(1)
 	go func() {
+		defer bg.Done()
 		if r.plain {
 			return // nothing to animate
 		}
@@ -433,31 +491,39 @@ func (r *Runner) Run() bool {
 		}
 	}()
 
-	// Signal handler goroutine
+	// Signal handler goroutine: handles every signal until Run finishes.
+	bg.Add(1)
 	go func() {
-		select {
-		case <-sigCh:
-			r.mu.Lock()
-			// Kill only commands still running: a finished command's PID may
-			// already belong to an unrelated process.
-			for i, s := range r.Statuses {
-				if s == StatusRunning {
-					r.Statuses[i] = StatusKilled
-					if p := r.procs[i]; p != nil {
-						_ = syscall.Kill(-p.Pid, syscall.SIGKILL) // whole process group
-					}
-				}
+		defer bg.Done()
+		for {
+			select {
+			case <-sigCh:
+				r.stop()
+			case <-done:
+				return
 			}
-			r.mu.Unlock()
-		case <-done:
 		}
-		signal.Stop(sigCh)
 	}()
 
 	for i, entry := range r.Entries {
 		wg.Add(1)
 		go func(idx int, e Entry) {
 			defer wg.Done()
+
+			// Don't launch anything once a stop signal has arrived.
+			r.procMu.Lock()
+			stopping := r.stopping
+			if stopping {
+				r.finished[idx] = true
+			}
+			r.procMu.Unlock()
+			if stopping {
+				r.mu.Lock()
+				r.Statuses[idx] = StatusKilled
+				r.renderStatus(0)
+				r.mu.Unlock()
+				return
+			}
 
 			c := exec.Command("sh", "-c", e.Command)
 			// New session: its own process group so Ctrl-C reaches children, and
@@ -489,6 +555,9 @@ func (r *Runner) Run() bool {
 				if ptmx != nil {
 					ptmx.Close()
 				}
+				r.procMu.Lock()
+				r.finished[idx] = true
+				r.procMu.Unlock()
 				r.mu.Lock()
 				r.emitOutput(e.Title, "failed to start: "+err.Error())
 				r.setStatus(idx, StatusError)
@@ -496,9 +565,14 @@ func (r *Runner) Run() bool {
 				r.mu.Unlock()
 				return
 			}
-			r.mu.Lock()
+			r.procMu.Lock()
 			r.procs[idx] = c.Process
-			r.mu.Unlock()
+			if r.stopping {
+				// The signal came while this command was starting, so the
+				// handler couldn't kill it: do it now.
+				_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			}
+			r.procMu.Unlock()
 
 			var copied chan struct{}
 			if ptmx != nil {
@@ -509,6 +583,12 @@ func (r *Runner) Run() bool {
 				}()
 			}
 			err = c.Wait()
+			// Reaped: from now on its PID may be reused, so never signal it again.
+			r.procMu.Lock()
+			r.finished[idx] = true
+			r.procs[idx] = nil
+			stopped := r.stopping
+			r.procMu.Unlock()
 			if ptmx != nil {
 				// WaitDelay only covers pipes exec made itself, so do the same for the pty.
 				select {
@@ -524,9 +604,12 @@ func (r *Runner) Run() bool {
 				err = nil // the command itself succeeded
 			}
 			r.mu.Lock()
-			if err != nil {
+			switch {
+			case stopped && err != nil:
+				r.Statuses[idx] = StatusKilled
+			case err != nil:
 				r.setStatus(idx, StatusError)
-			} else {
+			default:
 				r.setStatus(idx, StatusDone)
 			}
 			r.renderStatus(0)
@@ -536,6 +619,7 @@ func (r *Runner) Run() bool {
 
 	wg.Wait()
 	close(done)
+	bg.Wait() // no spinner or signal-handler redraw after this point
 
 	// Final render - switch back to main buffer and reprint output
 	r.mu.Lock()
