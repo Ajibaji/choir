@@ -120,17 +120,18 @@ func CheckUniqueTitles(entries []Entry) error {
 }
 
 // truncate keeps the first n visible runes of s. ANSI escape sequences
-// (colours) are kept whole and not counted.
+// (colours, OSC, etc.) are kept whole and not counted; incomplete escapes at
+// the end are omitted.
 // shortcut: counts runes, not terminal cells, so wide chars (CJK, emoji) overflow; use a width library if that matters.
 func truncate(s string, n int) string {
 	visible := 0
 	for i := 0; i < len(s); {
-		if strings.HasPrefix(s[i:], "\033[") {
-			j := i + 2
-			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
-				j++
+		if s[i] == '\033' {
+			l, _, complete := escapeLen(s, i)
+			if !complete {
+				return s[:i]
 			}
-			i = j + 1
+			i += l
 			continue
 		}
 		if visible == n {
@@ -223,12 +224,16 @@ type Runner struct {
 
 // NewRunner creates a Runner for the given entries.
 func NewRunner(entries []Entry, writer io.Writer, streamOutput bool) *Runner {
+	sanitized := make([]Entry, len(entries))
 	statuses := make([]string, len(entries))
 	colorMap := make(map[string]int)
-	for i := range statuses {
+	for i, e := range entries {
+		e.Title = sanitizeTitle(e.Title)
+		sanitized[i] = e
 		statuses[i] = StatusRunning
-		colorMap[entries[i].Title] = i
+		colorMap[e.Title] = i
 	}
+	entries = sanitized
 	termW, termH, err := term.GetSize(int(os.Stdout.Fd()))
 	if err != nil || termW <= 0 || termH <= 0 {
 		termW, termH = 80, 24
@@ -580,7 +585,8 @@ func (w *lineWriter) flush() {
 
 func (w *lineWriter) emit(line []byte) {
 	w.r.mu.Lock()
-	w.r.emitOutput(w.title, strings.TrimSuffix(string(line), "\r")) // pty lines end in \r\n
+	clean := sanitizeLine(string(line), !w.r.plain)
+	w.r.emitOutput(w.title, clean)
 	w.r.mu.Unlock()
 }
 
