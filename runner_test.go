@@ -2,8 +2,15 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func entriesFrom(commands ...string) []Entry {
@@ -55,7 +62,7 @@ func TestAllCommandsFail(t *testing.T) {
 }
 
 func TestInitialStatusIsRunning(t *testing.T) {
-	r := NewRunner(entriesFrom("true", "false"), nil, false)
+	r := NewRunner(entriesFrom("true", "false"), io.Discard, false)
 	for i, s := range r.Statuses {
 		if s != StatusRunning {
 			t.Fatalf("command %d: expected initial status %s, got %s", i, StatusRunning, s)
@@ -82,41 +89,49 @@ func TestCommandsRunInParallel(t *testing.T) {
 	}
 }
 
-// --- WrapText tests ---
-
-func TestWrapTextShort(t *testing.T) {
-	lines := WrapText("hello", 45)
-	if len(lines) != 1 || lines[0] != "hello" {
-		t.Fatalf("expected single line, got %v", lines)
+func TestStatusLayoutCapsRows(t *testing.T) {
+	// 100 entries on an 80x40 terminal must fit in the rows we allow.
+	if _, rows, _ := statusLayout(100, 80, 38); rows != 38 {
+		t.Fatalf("expected rows capped at 38, got %d", rows)
+	}
+	if _, rows, _ := statusLayout(3, 80, 0); rows != 1 {
+		t.Fatalf("expected at least 1 row, got %d", rows)
 	}
 }
 
-func TestWrapTextLong(t *testing.T) {
-	cmd := "echo this is a very long command that exceeds forty five characters easily"
-	lines := WrapText(cmd, 45)
-	if len(lines) < 2 {
-		t.Fatalf("expected multiple lines, got %d", len(lines))
-	}
-	for _, line := range lines {
-		if len(line) > 45 {
-			t.Fatalf("line exceeds 45 chars: %q", line)
-		}
-	}
-	for _, line := range lines {
-		if len(line) > 0 && line[0] == ' ' {
-			t.Fatalf("line starts with space: %q", line)
-		}
+func TestStatusGridShowsHiddenCount(t *testing.T) {
+	r := NewRunner(entriesFrom("a", "b", "c", "d", "e"), io.Discard, false)
+	lines := r.statusGrid(0, 80, 3) // 1 column at width 80
+	if len(lines) != 3 || !strings.Contains(lines[2], "+3 more") {
+		t.Fatalf("expected 3 rows ending in '+3 more', got %q", lines)
 	}
 }
 
-func TestStatusLinesCount(t *testing.T) {
-	entries := []Entry{
-		{Title: "short", Command: "true"},
-		{Title: "echo this is a very long command that exceeds forty five characters easily", Command: "true"},
+func TestCommandRunsOnce(t *testing.T) {
+	// Like running under nohup: children inherit an ignored SIGHUP.
+	signal.Ignore(syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP)
+	f := t.TempDir() + "/count"
+	r := NewRunner(entriesFrom("echo x >> "+f), io.Discard, false)
+	r.Run()
+	data, _ := os.ReadFile(f)
+	if n := strings.Count(string(data), "x"); n != 1 {
+		t.Fatalf("expected command to run once, ran %d times", n)
 	}
-	total := StatusLines(entries)
-	if total < 2 {
-		t.Fatalf("expected at least 2 status lines, got %d", total)
+}
+
+func TestLongLineDoesNotHang(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		done := make(chan bool)
+		go func() {
+			r := NewRunner(entriesFrom("head -c 2000000 /dev/zero | tr '\\0' a >&2; echo"), io.Discard, stream)
+			done <- r.Run()
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Run hung on a long output line (stream=%v)", stream)
+		}
 	}
 }
 
@@ -152,27 +167,22 @@ func TestParseEntryTitleTrimmed(t *testing.T) {
 	}
 }
 
-func TestParseEntriesUniqueTitles(t *testing.T) {
-	_, err := ParseEntries([]string{"Build::make", "Build::go build"})
-	if err == nil {
+func TestCheckUniqueTitles(t *testing.T) {
+	if CheckUniqueTitles([]Entry{ParseEntry("Build::make"), ParseEntry("Build::go build")}) == nil {
 		t.Fatal("expected error for duplicate titles")
 	}
-}
-
-func TestParseEntriesUniqueImplicitTitles(t *testing.T) {
-	_, err := ParseEntries([]string{"make build", "make build"})
-	if err == nil {
+	if CheckUniqueTitles([]Entry{ParseEntry("make build"), ParseEntry("make build")}) == nil {
 		t.Fatal("expected error for duplicate implicit titles")
 	}
-}
-
-func TestParseEntriesValid(t *testing.T) {
-	entries, err := ParseEntries([]string{"Build::make", "Test::go test"})
-	if err != nil {
+	if err := CheckUniqueTitles([]Entry{ParseEntry("Build::make"), ParseEntry("Test::go test")}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if entries[0].Title != "Build" || entries[1].Title != "Test" {
-		t.Fatalf("unexpected entries: %+v", entries)
+}
+
+func TestParseEntryOnlyFirstSeparatorSplits(t *testing.T) {
+	e := ParseEntry("Dump::perl -MData::Dumper -e 1")
+	if e.Title != "Dump" || e.Command != "perl -MData::Dumper -e 1" {
+		t.Fatalf("unexpected entry: %+v", e)
 	}
 }
 
@@ -222,47 +232,70 @@ func TestFormatLabelLong(t *testing.T) {
 	}
 }
 
+func TestTruncateKeepsRunesAndEscapes(t *testing.T) {
+	if got := truncate("héllo", 2); got != "hé" {
+		t.Fatalf("expected %q, got %q", "hé", got)
+	}
+	// The colour code is not counted and not cut in half.
+	if got := truncate("\033[31mred text", 3); got != "\033[31mred" {
+		t.Fatalf("expected colour kept whole, got %q", got)
+	}
+	if got := FormatLabel("ééé"); utf8.RuneCountInString(got) != LabelWidth {
+		t.Fatalf("expected %d runes, got %q", LabelWidth, got)
+	}
+}
+
+func TestOutputLinesCapped(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRunner([]Entry{{Title: "T", Command: "seq 1500"}}, &buf, true)
+	r.Run()
+	if len(r.OutputLines) != MaxKeptLines || !strings.Contains(r.OutputLines[len(r.OutputLines)-1], "1500") {
+		t.Fatalf("expected last %d lines kept, got %d", MaxKeptLines, len(r.OutputLines))
+	}
+}
+
 // --- Template tests ---
 
-func TestExpandTemplate(t *testing.T) {
-	result := ExpandTemplate("echo %%", []string{"foo", "bar", "baz"})
-	if len(result) != 3 {
-		t.Fatalf("expected 3 commands, got %d", len(result))
+func mustExpand(t *testing.T, template string, lines ...string) []Entry {
+	t.Helper()
+	entries, err := ExpandTemplate(template, lines)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	expected := []string{"foo::echo foo", "bar::echo bar", "baz::echo baz"}
-	for i, r := range result {
-		if r != expected[i] {
-			t.Fatalf("command %d: expected %q, got %q", i, expected[i], r)
+	return entries
+}
+
+func TestExpandTemplate(t *testing.T) {
+	result := mustExpand(t, "echo %%", "foo", "bar", "baz")
+	expected := []Entry{{"foo", "echo 'foo'"}, {"bar", "echo 'bar'"}, {"baz", "echo 'baz'"}}
+	if len(result) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(result))
+	}
+	for i, e := range result {
+		if e != expected[i] {
+			t.Fatalf("entry %d: expected %+v, got %+v", i, expected[i], e)
 		}
 	}
 }
 
 func TestExpandTemplateMultiplePlaceholders(t *testing.T) {
-	result := ExpandTemplate("cp %% /tmp/%%", []string{"file.txt"})
-	if len(result) != 1 {
-		t.Fatalf("expected 1 command, got %d", len(result))
-	}
-	if result[0] != "file.txt::cp file.txt /tmp/file.txt" {
-		t.Fatalf("unexpected result: %q", result[0])
+	result := mustExpand(t, "cp %% /tmp/%%", "file.txt")
+	if result[0] != (Entry{"file.txt", "cp 'file.txt' /tmp/'file.txt'"}) {
+		t.Fatalf("unexpected result: %+v", result[0])
 	}
 }
 
-func TestExpandTemplateGeneratesUniqueEntries(t *testing.T) {
-	result := ExpandTemplate("echo %%", []string{"a", "b", "c"})
-	entries, err := ParseEntries(result)
-	if err != nil {
-		t.Fatalf("expected unique titles, got error: %v", err)
-	}
-	if entries[0].Title != "a" || entries[1].Title != "b" || entries[2].Title != "c" {
-		t.Fatalf("unexpected titles: %+v", entries)
+func TestExpandTemplateValueWithSeparator(t *testing.T) {
+	// IPv6 addresses contain "::" and must not be split into title and command.
+	result := mustExpand(t, "ping6 %%", "fe80::1")
+	if result[0] != (Entry{"fe80::1", "ping6 'fe80::1'"}) {
+		t.Fatalf("unexpected result: %+v", result[0])
 	}
 }
 
 func TestExpandTemplateRunsCommands(t *testing.T) {
 	var buf bytes.Buffer
-	result := ExpandTemplate("echo %%", []string{"hello", "world"})
-	entries, _ := ParseEntries(result)
-	r := NewRunner(entries, &buf, false)
+	r := NewRunner(mustExpand(t, "echo %%", "hello", "world"), &buf, false)
 	if !r.Run() {
 		t.Fatal("expected success")
 	}
@@ -270,6 +303,37 @@ func TestExpandTemplateRunsCommands(t *testing.T) {
 		if s != StatusDone {
 			t.Fatalf("command %d: expected %s, got %s", i, StatusDone, s)
 		}
+	}
+}
+
+func TestExpandTemplateQuotesValues(t *testing.T) {
+	// Spaces, quotes, shell syntax and %% in the value stay literal.
+	value := "it's a;b $(x) 50%%"
+	result := mustExpand(t, "printf %s %%", value)
+	out, err := exec.Command("sh", "-c", result[0].Command).Output()
+	if err != nil || string(out) != value {
+		t.Fatalf("expected %q, got %q (err %v)", value, out, err)
+	}
+}
+
+func TestExpandTemplateTransform(t *testing.T) {
+	result := mustExpand(t, "{basename}%%::cat {basename}%%", "/tmp/a b.txt")
+	if result[0] != (Entry{"a b.txt", "cat 'a b.txt'"}) {
+		t.Fatalf("unexpected result: %+v", result[0])
+	}
+}
+
+func TestExpandTemplateTransformError(t *testing.T) {
+	if _, err := ExpandTemplate("cat {no_such_cmd_xyz}%%", []string{"a"}); err == nil {
+		t.Fatal("expected error for failing transform command")
+	}
+}
+
+func TestExpandTemplateWordBeforePlaceholderIsLiteral(t *testing.T) {
+	// "test%%" must not run the test command.
+	result := mustExpand(t, "./run test%%", "1")
+	if result[0] != (Entry{"1", "./run test'1'"}) {
+		t.Fatalf("unexpected result: %+v", result[0])
 	}
 }
 
@@ -401,6 +465,139 @@ func TestOutputLineAppearsOnce(t *testing.T) {
 	if count != 2 {
 		// Once during live output, once in final reprint
 		t.Fatalf("expected output line to appear exactly twice, appeared %d times", count)
+	}
+}
+
+func TestPlainOutputHasNoEscapes(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRunner([]Entry{{Title: "T", Command: "echo hi; sleep 0.2"}}, &buf, true)
+	r.plain = true
+	r.Run()
+	out := buf.String()
+	if strings.Contains(out, "\033[K") || strings.Contains(out, "\033[?1049") {
+		t.Fatalf("plain output contains terminal control codes: %q", out)
+	}
+	if strings.Count(out, "hi") != 1 || !strings.Contains(out, StatusDone) {
+		t.Fatalf("expected output once and final status, got %q", out)
+	}
+}
+
+func TestPlainOutputKeepsLongLines(t *testing.T) {
+	var buf bytes.Buffer
+	long := strings.Repeat("x", 300)
+	r := NewRunner([]Entry{{Title: "T", Command: "echo " + long}}, &buf, true)
+	r.plain = true
+	r.Run()
+	if !strings.Contains(buf.String(), long) {
+		t.Fatalf("expected full line in plain output, got %q", buf.String())
+	}
+}
+
+func TestPromptFailsInsteadOfHanging(t *testing.T) {
+	// Commands get no controlling terminal, so reading /dev/tty fails fast.
+	// Only catches a regression when the tests run from a terminal.
+	for _, stream := range []bool{false, true} {
+		done := make(chan bool)
+		go func() {
+			done <- NewRunner(entriesFrom("cat /dev/tty"), io.Discard, stream).Run()
+		}()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatalf("expected failure reading /dev/tty (stream=%v)", stream)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("command reading /dev/tty hung (stream=%v)", stream)
+		}
+	}
+}
+
+func TestInterruptKillsCommands(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		r := NewRunner(entriesFrom("sleep 10"), io.Discard, stream)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+		}()
+		start := time.Now()
+		if r.Run() {
+			t.Fatal("expected failure after interrupt")
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatalf("interrupt did not kill commands (stream=%v)", stream)
+		}
+		if r.Statuses[0] != StatusKilled {
+			t.Fatalf("expected %s, got %s", StatusKilled, r.Statuses[0])
+		}
+	}
+}
+
+func TestStartFailureShowsReason(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRunner(entriesFrom("true"), &buf, false)
+	t.Setenv("PATH", "") // sh can't be found, so the command can't start
+	if r.Run() {
+		t.Fatal("expected failure")
+	}
+	if len(r.OutputLines) != 1 || !strings.Contains(r.OutputLines[0], "failed to start") {
+		t.Fatalf("expected start error in output, got %q", r.OutputLines)
+	}
+}
+
+func TestBackgroundChildDoesNotBlock(t *testing.T) {
+	// The command exits at once; its background child holds the output open.
+	for _, plain := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			r := NewRunner(entriesFrom("sleep 5 & echo started"), io.Discard, stream)
+			r.plain = plain
+			start := time.Now()
+			if !r.Run() {
+				t.Fatalf("expected success (plain=%v stream=%v)", plain, stream)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Fatalf("waited %v for background child (plain=%v stream=%v)", d, plain, stream)
+			}
+		}
+	}
+}
+
+func TestPlainOutputHasNoColour(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRunner([]Entry{{Title: "T", Command: "echo hi"}}, &buf, true)
+	r.plain = true
+	r.Run()
+	if strings.Contains(buf.String(), "\033[") {
+		t.Fatalf("plain output contains colour codes: %q", buf.String())
+	}
+}
+
+func TestLineWriterSplitsLines(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRunner(entriesFrom("x"), &buf, true)
+	w := &lineWriter{r: r, title: "x"}
+	w.Write([]byte("one\r\ntw"))
+	w.Write([]byte("o\nthree"))
+	w.flush()
+	want := []string{"one", "two", "three"}
+	if len(r.OutputLines) != len(want) {
+		t.Fatalf("expected %d lines, got %q", len(want), r.OutputLines)
+	}
+	for i, line := range r.OutputLines {
+		if !strings.HasSuffix(line, "│ "+want[i]+ColorReset) {
+			t.Fatalf("line %d: expected %q, got %q", i, want[i], line)
+		}
+	}
+}
+
+func TestInterruptSkipsFinishedCommands(t *testing.T) {
+	r := NewRunner(entriesFrom("true", "sleep 10"), io.Discard, false)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+	}()
+	r.Run()
+	if r.Statuses[0] != StatusDone || r.Statuses[1] != StatusKilled {
+		t.Fatalf("expected [done killed], got %q", r.Statuses)
 	}
 }
 

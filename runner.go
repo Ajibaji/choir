@@ -1,7 +1,8 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -27,12 +29,12 @@ const (
 const TitleSeparator = "::"
 const LabelWidth = 20
 
+// MaxKeptLines is how many output lines are kept for the final reprint.
+const MaxKeptLines = 1000
+
 var SpinnerFrames = []string{"⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "}
 
-const (
-	StatusCol   = 50
-	MaxCmdWidth = 45
-)
+const StatusCol = 50
 
 // Entry represents a command with an optional custom title.
 type Entry struct {
@@ -40,100 +42,111 @@ type Entry struct {
 	Command string
 }
 
-// commandPlaceholderRe matches a word immediately preceding %% (e.g. basename%%)
-var commandPlaceholderRe = regexp.MustCompile(`(\w+)%%`)
+// placeholderRe matches %% or {cmd}%% (e.g. {basename}%%).
+var placeholderRe = regexp.MustCompile(`(?:\{(\w+)\})?%%`)
 
-// expandCommandPlaceholders replaces word%% patterns by running the word as a
-// command with the value as an argument, and replaces plain %% with the value.
-func expandCommandPlaceholders(template string, value string) string {
-	// First, replace command%% patterns
-	result := commandPlaceholderRe.ReplaceAllStringFunc(template, func(match string) string {
-		cmd := match[:len(match)-2] // strip trailing %%
-		out, err := exec.Command(cmd, value).Output()
-		if err != nil {
-			return value // fallback to raw value on error
-		}
-		return strings.TrimRight(string(out), "\n")
-	})
-	// Then, replace any remaining plain %%
-	result = strings.ReplaceAll(result, "%%", value)
-	return result
+// shellQuote wraps s in single quotes so sh treats it as one literal word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// ExpandTemplate generates command args from a template and input lines.
-func ExpandTemplate(template string, lines []string) []string {
-	var result []string
-	for _, line := range lines {
-		if idx := strings.Index(template, TitleSeparator); idx >= 0 {
-			// Template has an explicit title part
-			titleTemplate := template[:idx]
-			cmdTemplate := template[idx+len(TitleSeparator):]
-			title := expandCommandPlaceholders(titleTemplate, line)
-			cmd := expandCommandPlaceholders(cmdTemplate, line)
-			result = append(result, title+TitleSeparator+cmd)
-		} else {
-			cmd := expandCommandPlaceholders(template, line)
-			result = append(result, line+TitleSeparator+cmd)
+// expandPlaceholders replaces %% with value and {cmd}%% with the output of
+// running cmd with value as its argument. With quote set, inserted text is
+// shell-quoted. One pass, so inserted text containing %% is never re-expanded.
+func expandPlaceholders(template string, value string, quote bool) (string, error) {
+	var cmdErr error
+	result := placeholderRe.ReplaceAllStringFunc(template, func(match string) string {
+		v := value
+		if cmd := placeholderRe.FindStringSubmatch(match)[1]; cmd != "" {
+			out, err := exec.Command(cmd, value).Output()
+			if err != nil && cmdErr == nil {
+				cmdErr = fmt.Errorf("{%s}%%%%: %v", cmd, err)
+			}
+			v = strings.TrimRight(string(out), "\n")
 		}
+		if quote {
+			return shellQuote(v)
+		}
+		return v
+	})
+	return result, cmdErr
+}
+
+// ExpandTemplate generates entries from a template and input lines. The
+// value is never parsed for "::", so values like IPv6 addresses stay whole.
+func ExpandTemplate(template string, lines []string) ([]Entry, error) {
+	titleTemplate, cmdTemplate, hasTitle := strings.Cut(template, TitleSeparator)
+	if !hasTitle {
+		cmdTemplate = template
 	}
-	return result
+	var result []Entry
+	for _, line := range lines {
+		title := line
+		if hasTitle {
+			t, err := expandPlaceholders(titleTemplate, line, false)
+			if err != nil {
+				return nil, err
+			}
+			title = strings.TrimSpace(t)
+		}
+		cmd, err := expandPlaceholders(cmdTemplate, line, true)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, Entry{Title: title, Command: strings.TrimSpace(cmd)})
+	}
+	return result, nil
 }
 
 // ParseEntry parses a command argument, extracting an optional title.
+// Only the first "::" splits, so "T::perl -MData::Dumper" keeps its command.
 func ParseEntry(arg string) Entry {
-	if idx := strings.Index(arg, TitleSeparator); idx >= 0 {
-		return Entry{
-			Title:   strings.TrimSpace(arg[:idx]),
-			Command: strings.TrimSpace(arg[idx+len(TitleSeparator):]),
-		}
+	if title, cmd, ok := strings.Cut(arg, TitleSeparator); ok {
+		return Entry{Title: strings.TrimSpace(title), Command: strings.TrimSpace(cmd)}
 	}
 	return Entry{Title: arg, Command: arg}
 }
 
-// ParseEntries parses all arguments and validates title uniqueness.
-func ParseEntries(args []string) ([]Entry, error) {
-	entries := make([]Entry, len(args))
+// CheckUniqueTitles returns an error if two entries share a title.
+func CheckUniqueTitles(entries []Entry) error {
 	seen := make(map[string]bool)
-	for i, arg := range args {
-		entries[i] = ParseEntry(arg)
-		if seen[entries[i].Title] {
-			return nil, fmt.Errorf("duplicate title: %q", entries[i].Title)
+	for _, e := range entries {
+		if seen[e.Title] {
+			return fmt.Errorf("duplicate title: %q", e.Title)
 		}
-		seen[entries[i].Title] = true
+		seen[e.Title] = true
 	}
-	return entries, nil
+	return nil
 }
 
-// WrapText wraps text to the given width without splitting words.
-func WrapText(text string, width int) []string {
-	if len(text) <= width {
-		return []string{text}
-	}
-	words := strings.Fields(text)
-	var lines []string
-	current := ""
-	for _, word := range words {
-		if current == "" {
-			current = word
-		} else if len(current)+1+len(word) <= width {
-			current += " " + word
-		} else {
-			lines = append(lines, current)
-			current = word
+// truncate keeps the first n visible runes of s. ANSI escape sequences
+// (colours) are kept whole and not counted.
+// shortcut: counts runes, not terminal cells, so wide chars (CJK, emoji) overflow; use a width library if that matters.
+func truncate(s string, n int) string {
+	visible := 0
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "\033[") {
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			i = j + 1
+			continue
 		}
+		if visible == n {
+			return s[:i]
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		visible++
 	}
-	if current != "" {
-		lines = append(lines, current)
-	}
-	return lines
+	return s
 }
 
 // FormatLabel pads/truncates a title to LabelWidth.
 func FormatLabel(title string) string {
-	if len(title) >= LabelWidth {
-		return title[:LabelWidth]
-	}
-	return title + strings.Repeat(" ", LabelWidth-len(title))
+	title = truncate(title, LabelWidth)
+	return title + strings.Repeat(" ", LabelWidth-utf8.RuneCountInString(title))
 }
 
 // GetTerminalWidth returns the terminal width or a default.
@@ -145,30 +158,18 @@ func GetTerminalWidth() int {
 	return w
 }
 
-// OutputWidth returns usable width (terminal width minus 2 for margins).
-func OutputWidth() int {
-	w := GetTerminalWidth()
-	return w - 2
-}
-
-// StatusColumns returns how many columns fit in the terminal width.
-func StatusColumns(termWidth int) int {
-	colWidth := StatusCol + 4 // title + padding + status icon
-	// Account for dividers: cols-1 dividers of 3 chars each (" │ ")
-	// cols * colWidth + (cols-1)*3 <= termWidth
-	// cols * (colWidth + 3) <= termWidth + 3
-	cols := (termWidth + 3) / (colWidth + 3)
-	if cols < 1 {
-		cols = 1
+// statusLayout returns the status grid shape for n entries in termWidth,
+// using at most maxRows rows (at least 1).
+func statusLayout(n, termWidth, maxRows int) (cols, rows, colWidth int) {
+	innerWidth := termWidth - 2
+	// Each column is StatusCol+4 wide (title, padding, icon), plus 3 for " │ " between columns.
+	cols = max((innerWidth+3)/(StatusCol+4+3), 1)
+	rows = (n + cols - 1) / cols
+	if rows > maxRows {
+		rows = max(maxRows, 1)
 	}
-	return cols
-}
-
-// StatusLines returns the number of terminal lines needed for the status list.
-func StatusLines(entries []Entry) int {
-	cols := StatusColumns(GetTerminalWidth())
-	rows := (len(entries) + cols - 1) / cols
-	return rows
+	colWidth = (innerWidth - (cols-1)*3) / cols
+	return cols, rows, colWidth
 }
 
 // LabelColors is the set of ANSI colors used for output labels.
@@ -194,16 +195,13 @@ func FormatOutputLine(title string, line string, maxWidth int, colorIdx int) str
 	coloredLabel := color + label + ColorReset + " │ "
 	// maxWidth calculation uses the visible width (without escape codes)
 	visiblePrefix := label + " │ "
-	maxLine := maxWidth - len(visiblePrefix)
+	maxLine := maxWidth - utf8.RuneCountInString(visiblePrefix)
 	if maxLine < 10 {
 		maxLine = 10
 	}
-	if len(line) > maxLine {
-		line = line[:maxLine]
-	}
-	return coloredLabel + line
+	// Reset so a colour cut off mid-line doesn't leak into later output.
+	return coloredLabel + truncate(line, maxLine) + ColorReset
 }
-
 
 // Runner executes commands in parallel and tracks their statuses.
 type Runner struct {
@@ -214,12 +212,13 @@ type Runner struct {
 	OutputLines  []string
 	outputWidth  int
 	statusHeight int // rows for status entries + 1 for divider
+	scrollEnd    int // last row of the output area
 	colorMap     map[string]int
 	mu           sync.Mutex
 	writer       io.Writer
 	termHeight   int
-	procs        []*os.Process // tracked processes for cleanup
-	cancelled    bool
+	procs        []*os.Process // per entry, for cleanup
+	plain        bool          // writer is not a terminal: no live redraw, output printed as it comes
 }
 
 // NewRunner creates a Runner for the given entries.
@@ -230,45 +229,44 @@ func NewRunner(entries []Entry, writer io.Writer, streamOutput bool) *Runner {
 		statuses[i] = StatusRunning
 		colorMap[entries[i].Title] = i
 	}
-	statusRows := StatusLines(entries)
-	_, termH, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil || termH <= 0 {
-		termH = 24
+	termW, termH, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil || termW <= 0 || termH <= 0 {
+		termW, termH = 80, 24
 	}
+	// Leave at least one output line and the divider.
+	_, statusRows, _ := statusLayout(len(entries), termW, termH-2)
 
 	return &Runner{
 		Entries:      entries,
 		Statuses:     statuses,
+		procs:        make([]*os.Process, len(entries)),
 		StreamOut:    streamOutput,
-		outputWidth:  OutputWidth(),
+		outputWidth:  termW - 2,
 		statusHeight: statusRows + 1, // entries + divider
 		colorMap:     colorMap,
 		writer:       writer,
 		termHeight:   termH,
+		scrollEnd:    max(termH-(statusRows+1), 1),
 	}
 }
 
 // setupScrollRegion sets up the alternate screen and scroll region.
 func (r *Runner) setupScrollRegion() {
-	if r.writer == nil {
+	if r.plain {
 		return
 	}
 	// Switch to alternate screen buffer (preserves main scrollback)
 	fmt.Fprintf(r.writer, "\033[?1049h")
 	fmt.Fprintf(r.writer, "\033[?25l") // Hide cursor
-	scrollEnd := r.termHeight - r.statusHeight
-	if scrollEnd < 1 {
-		scrollEnd = 1
-	}
 	// Set scroll region to top portion
-	fmt.Fprintf(r.writer, "\033[1;%dr", scrollEnd)
+	fmt.Fprintf(r.writer, "\033[1;%dr", r.scrollEnd)
 	// Position cursor at bottom of scroll region
-	fmt.Fprintf(r.writer, "\033[%d;1H", scrollEnd)
+	fmt.Fprintf(r.writer, "\033[%d;1H", r.scrollEnd)
 }
 
 // resetScrollRegion restores the terminal to normal state.
 func (r *Runner) resetScrollRegion() {
-	if r.writer == nil {
+	if r.plain {
 		return
 	}
 	// Reset scroll region
@@ -281,61 +279,64 @@ func (r *Runner) resetScrollRegion() {
 
 // printFinalOutput reprints the captured output and final status to the main buffer.
 func (r *Runner) printFinalOutput() {
-	if r.writer == nil {
-		return
-	}
 	termWidth := GetTerminalWidth()
 	// Single blank line between command and output
 	fmt.Fprintf(r.writer, "\n")
-	// Reprint all captured output lines
-	for _, line := range r.OutputLines {
-		fmt.Fprintf(r.writer, "%s\n", line)
+	// Reprint all captured output lines (plain mode already printed them)
+	if !r.plain {
+		for _, line := range r.OutputLines {
+			fmt.Fprintf(r.writer, "%s\n", line)
+		}
 	}
 	// Print divider
 	fmt.Fprintf(r.writer, " %s\n", strings.Repeat("─", termWidth-2))
-	// Print final status
-	innerWidth := termWidth - 2
-	cols := StatusColumns(innerWidth)
-	availableWidth := innerWidth - (cols-1)*3
-	colWidth := availableWidth / cols
-	rows := (len(r.Entries) + cols - 1) / cols
-	statusDisplayWidth := 2
+	// Print final status (main buffer scrolls, so no row limit)
+	for _, line := range r.statusGrid(0, termWidth, len(r.Entries)) {
+		fmt.Fprintf(r.writer, " %s\n", line)
+	}
+}
 
+// statusGrid lays out entry titles and statuses in column-major rows of at
+// most maxRows. If entries don't fit, the last cell shows how many are hidden.
+func (r *Runner) statusGrid(frame, termWidth, maxRows int) []string {
+	n := len(r.Entries)
+	cols, rows, colWidth := statusLayout(n, termWidth, maxRows)
+	lastSlot := cols*rows - 1
+	statusDisplayWidth := 2
+	lines := make([]string, rows)
 	for row := 0; row < rows; row++ {
-		fmt.Fprintf(r.writer, " ")
-		first := true
+		var b strings.Builder
 		for col := 0; col < cols; col++ {
 			idx := col*rows + row
-			if idx >= len(r.Entries) {
+			if idx >= n {
 				continue
 			}
-			if !first {
-				fmt.Fprintf(r.writer, " │ ")
+			if col > 0 {
+				b.WriteString(" │ ")
 			}
-			first = false
-			e := r.Entries[idx]
+			// shortcut: hidden entries are simply the last ones, not the running/failed ones; prioritise if users ask.
+			if idx == lastSlot && n > lastSlot+1 {
+				b.WriteString(fmt.Sprintf("… +%d more", n-lastSlot))
+				continue
+			}
 			status := r.Statuses[idx]
-			title := e.Title
-			maxTitle := colWidth - statusDisplayWidth - 1
-			if maxTitle < 5 {
-				maxTitle = 5
+			if status == StatusRunning {
+				status = SpinnerFrames[frame%len(SpinnerFrames)]
 			}
-			if len(title) > maxTitle {
-				title = title[:maxTitle]
-			}
-			padding := colWidth - len(title) - statusDisplayWidth
-			if padding < 1 {
-				padding = 1
-			}
-			fmt.Fprintf(r.writer, "%s%*s%s", title, padding, "", status)
+			title := r.Entries[idx].Title
+			maxTitle := max(colWidth-statusDisplayWidth-1, 5)
+			title = truncate(title, maxTitle)
+			padding := max(colWidth-utf8.RuneCountInString(title)-statusDisplayWidth, 1)
+			b.WriteString(fmt.Sprintf("%s%*s%s", title, padding, "", status))
 		}
-		fmt.Fprintf(r.writer, "\n")
+		lines[row] = b.String()
 	}
+	return lines
 }
 
 // renderStatus redraws the fixed status area (divider + entries) at the bottom.
 func (r *Runner) renderStatus(frame int) {
-	if r.writer == nil {
+	if r.plain {
 		return
 	}
 	var buf strings.Builder
@@ -343,70 +344,34 @@ func (r *Runner) renderStatus(frame int) {
 	termWidth := GetTerminalWidth()
 	// Draw divider
 	buf.WriteString(fmt.Sprintf("\033[%d;1H\033[K %s", startRow, strings.Repeat("─", termWidth-2)))
-	// Draw status entries on subsequent rows
-	innerWidth := termWidth - 2
-	cols := StatusColumns(innerWidth)
-	// Available width for entries after subtracting dividers between columns
-	availableWidth := innerWidth - (cols-1)*3
-	colWidth := availableWidth / cols
-	rows := (len(r.Entries) + cols - 1) / cols
-	statusDisplayWidth := 2
-
-	for row := 0; row < rows; row++ {
-		buf.WriteString(fmt.Sprintf("\033[%d;1H\033[K ", startRow+1+row))
-		first := true
-		for col := 0; col < cols; col++ {
-			idx := col*rows + row
-			if idx >= len(r.Entries) {
-				continue
-			}
-			if !first {
-				buf.WriteString(" │ ")
-			}
-			first = false
-			e := r.Entries[idx]
-			status := r.Statuses[idx]
-			if status == StatusRunning {
-				status = SpinnerFrames[frame%len(SpinnerFrames)]
-			}
-			title := e.Title
-			maxTitle := colWidth - statusDisplayWidth - 1
-			if maxTitle < 5 {
-				maxTitle = 5
-			}
-			if len(title) > maxTitle {
-				title = title[:maxTitle]
-			}
-			padding := colWidth - len(title) - statusDisplayWidth
-			if padding < 1 {
-				padding = 1
-			}
-			buf.WriteString(fmt.Sprintf("%s%*s%s", title, padding, "", status))
-		}
+	// Never draw more rows than were reserved, even if the terminal was resized.
+	for row, line := range r.statusGrid(frame, termWidth, r.statusHeight-1) {
+		buf.WriteString(fmt.Sprintf("\033[%d;1H\033[K %s", startRow+1+row, line))
 	}
 	// Move cursor back to the scroll region
-	scrollEnd := r.termHeight - r.statusHeight
-	if scrollEnd < 1 {
-		scrollEnd = 1
-	}
-	buf.WriteString(fmt.Sprintf("\033[%d;1H", scrollEnd))
+	buf.WriteString(fmt.Sprintf("\033[%d;1H", r.scrollEnd))
 	fmt.Fprint(r.writer, buf.String())
 }
 
 // emitOutput prints a new output line in the scroll region.
 func (r *Runner) emitOutput(title string, line string) {
-	if r.writer == nil {
+	var formatted string
+	if r.plain {
+		// No screen to fit and maybe no colour support: whole line, no colour codes.
+		formatted = FormatLabel(title) + " │ " + line
+	} else {
+		formatted = FormatOutputLine(title, line, r.outputWidth, r.colorMap[title])
+	}
+	r.OutputLines = append(r.OutputLines, formatted)
+	if len(r.OutputLines) > MaxKeptLines {
+		r.OutputLines = r.OutputLines[1:]
+	}
+	if r.plain {
+		fmt.Fprintf(r.writer, " %s\n", formatted)
 		return
 	}
-	colorIdx := r.colorMap[title]
-	formatted := FormatOutputLine(title, line, r.outputWidth, colorIdx)
-	r.OutputLines = append(r.OutputLines, formatted)
-	scrollEnd := r.termHeight - r.statusHeight
-	if scrollEnd < 1 {
-		scrollEnd = 1
-	}
 	// Position at bottom of scroll region and print with newline to scroll
-	fmt.Fprintf(r.writer, "\033[%d;1H\n\033[K %s", scrollEnd, formatted)
+	fmt.Fprintf(r.writer, "\033[%d;1H\n\033[K %s", r.scrollEnd, formatted)
 }
 
 // Run executes all commands in parallel. Returns true if all succeeded.
@@ -425,6 +390,9 @@ func (r *Runner) Run() bool {
 	// Spinner ticker
 	done := make(chan struct{})
 	go func() {
+		if r.plain {
+			return // nothing to animate
+		}
 		frame := 0
 		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
@@ -435,9 +403,7 @@ func (r *Runner) Run() bool {
 			case <-ticker.C:
 				frame++
 				r.mu.Lock()
-				if !r.cancelled {
-					r.renderStatus(frame)
-				}
+				r.renderStatus(frame)
 				r.mu.Unlock()
 			}
 		}
@@ -448,14 +414,16 @@ func (r *Runner) Run() bool {
 		select {
 		case <-sigCh:
 			r.mu.Lock()
-			r.cancelled = true
-			// Mark all running processes as killed
+			// Kill only commands still running: a finished command's PID may
+			// already belong to an unrelated process.
 			for i, s := range r.Statuses {
 				if s == StatusRunning {
 					r.Statuses[i] = StatusKilled
+					if p := r.procs[i]; p != nil {
+						_ = syscall.Kill(-p.Pid, syscall.SIGKILL) // whole process group
+					}
 				}
 			}
-			r.killAll()
 			r.mu.Unlock()
 		case <-done:
 		}
@@ -468,61 +436,69 @@ func (r *Runner) Run() bool {
 			defer wg.Done()
 
 			c := exec.Command("sh", "-c", e.Command)
-
-			// Use a pty so commands emit colour output as if connected to a terminal
-			ptmx, err := pty.Start(c)
+			// New session: its own process group so Ctrl-C reaches children, and
+			// no controlling terminal, so prompts (ssh, sudo) fail instead of hanging.
+			c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			// A background child (e.g. "server &") may keep the output open after
+			// the command exits; stop waiting for it after this long.
+			c.WaitDelay = time.Second
+			lw := &lineWriter{r: r, title: e.Title}
+			var ptmx *os.File
+			var err error
+			switch {
+			case r.StreamOut && !r.plain:
+				// pty on stdout+stderr so commands emit colour as if on a terminal
+				var tty *os.File
+				if ptmx, tty, err = openPty(); err == nil {
+					c.Stdout, c.Stderr = tty, tty
+					err = c.Start()
+					tty.Close() // only the child holds it now, so reads end when it exits
+				}
+			case r.StreamOut:
+				c.Stdout, c.Stderr = lw, lw // same writer: exec serialises the writes
+				err = c.Start()
+			default:
+				c.Stderr = lw
+				err = c.Start()
+			}
 			if err != nil {
+				if ptmx != nil {
+					ptmx.Close()
+				}
 				r.mu.Lock()
+				r.emitOutput(e.Title, "failed to start: "+err.Error())
 				r.setStatus(idx, StatusError)
 				r.renderStatus(0)
 				r.mu.Unlock()
 				return
 			}
 			r.mu.Lock()
-			r.trackProc(c.Process)
+			r.procs[idx] = c.Process
 			r.mu.Unlock()
 
-			// Read pty output (combined stdout+stderr from the pty)
-			// Only emit if streaming stdout or always for stderr
-			// With a pty, stdout and stderr are merged, so we always stream
-			if r.StreamOut {
-				r.streamLines(e.Title, ptmx)
-			} else {
-				// Even without -o, we want stderr. With a pty, stdout and
-				// stderr are merged, so without -o we suppress all pty output
-				// to avoid showing stdout. Use pipes for non-streaming mode.
-				ptmx.Close()
-				// Fall back to pipe mode for stderr-only
-				c2 := exec.Command("sh", "-c", e.Command)
-				c2.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				stderr, _ := c2.StderrPipe()
-				if err2 := c2.Start(); err2 != nil {
-					_ = c.Wait()
-					r.mu.Lock()
-					r.setStatus(idx, StatusError)
-					r.renderStatus(0)
-					r.mu.Unlock()
-					return
-				}
-				r.mu.Lock()
-				r.trackProc(c2.Process)
-				r.mu.Unlock()
-				r.streamLines(e.Title, stderr)
-				err = c2.Wait()
-				_ = c.Wait()
-				r.mu.Lock()
-				if err != nil {
-					r.setStatus(idx, StatusError)
-				} else {
-					r.setStatus(idx, StatusDone)
-				}
-				r.renderStatus(0)
-				r.mu.Unlock()
-				return
+			var copied chan struct{}
+			if ptmx != nil {
+				copied = make(chan struct{})
+				go func() {
+					_, _ = io.Copy(lw, ptmx)
+					close(copied)
+				}()
 			}
-
 			err = c.Wait()
-			ptmx.Close()
+			if ptmx != nil {
+				// WaitDelay only covers pipes exec made itself, so do the same for the pty.
+				select {
+				case <-copied:
+				case <-time.After(c.WaitDelay):
+					ptmx.SetReadDeadline(time.Now())
+				}
+				<-copied
+				ptmx.Close()
+			}
+			lw.flush()
+			if errors.Is(err, exec.ErrWaitDelay) {
+				err = nil // the command itself succeeded
+			}
 			r.mu.Lock()
 			if err != nil {
 				r.setStatus(idx, StatusError)
@@ -551,29 +527,61 @@ func (r *Runner) Run() bool {
 	return true
 }
 
-func (r *Runner) streamLines(title string, reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		r.mu.Lock()
-		r.emitOutput(title, line)
-		r.mu.Unlock()
+// openPty opens a pty whose master side supports read deadlines, so a
+// background child holding the pty open can't block us forever.
+func openPty() (ptmx, tty *os.File, err error) {
+	p, tty, err := pty.Open()
+	if err != nil {
+		return nil, nil, err
 	}
+	defer p.Close()
+	// A non-blocking fd goes through Go's poller, which is what makes deadlines work.
+	fd, err := syscall.Dup(int(p.Fd()))
+	if err == nil {
+		err = syscall.SetNonblock(fd, true)
+	}
+	if err != nil {
+		tty.Close()
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(fd), p.Name()), tty, nil
 }
 
-// trackProc adds a process to the tracked list for cleanup.
-func (r *Runner) trackProc(p *os.Process) {
-	r.procs = append(r.procs, p)
+// lineWriter splits written output into lines and emits each one.
+type lineWriter struct {
+	r     *Runner
+	title string
+	buf   []byte
 }
 
-// killAll sends SIGKILL to all tracked process groups.
-func (r *Runner) killAll() {
-	for _, p := range r.procs {
-		if p != nil {
-			// Kill the entire process group
-			_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			break
 		}
+		w.emit(w.buf[:i])
+		w.buf = w.buf[i+1:]
 	}
+	if len(w.buf) > 1<<20 {
+		w.flush() // no newline in 1 MB: emit it anyway so memory stays bounded
+	}
+	return len(p), nil
+}
+
+// flush emits any trailing text that had no newline.
+func (w *lineWriter) flush() {
+	if len(w.buf) > 0 {
+		w.emit(w.buf)
+		w.buf = nil
+	}
+}
+
+func (w *lineWriter) emit(line []byte) {
+	w.r.mu.Lock()
+	w.r.emitOutput(w.title, strings.TrimSuffix(string(line), "\r")) // pty lines end in \r\n
+	w.r.mu.Unlock()
 }
 
 // setStatus sets the status for an entry, but won't overwrite StatusKilled.

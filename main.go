@@ -3,8 +3,12 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 func main() {
@@ -26,9 +30,22 @@ func main() {
 			}
 			i++
 			template = args[i]
+		case "--help", "-h":
+			usage(os.Stdout)
+			os.Exit(0)
 		default:
+			if strings.HasPrefix(args[i], "-") {
+				fmt.Fprintf(os.Stderr, "Error: unknown flag %q\n", args[i])
+				usage(os.Stderr)
+				os.Exit(1)
+			}
 			commands = append(commands, args[i])
 		}
+	}
+
+	entries := make([]Entry, 0, len(commands))
+	for _, c := range commands {
+		entries = append(entries, ParseEntry(c))
 	}
 
 	// If template is set, read stdin lines and generate commands
@@ -42,27 +59,39 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: --template requires piped input\n")
 			os.Exit(1)
 		}
-		commands = append(commands, ExpandTemplate(template, lines)...)
+		expanded, err := ExpandTemplate(template, lines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		entries = append(entries, expanded...)
 	}
 
-	if len(commands) == 0 {
-		fmt.Fprintf(os.Stderr, "Usage: choir [-o|--output] [-t|--template <template>] <[title::]command1> ...\n")
-		fmt.Fprintf(os.Stderr, "  Template: use '%%%%' as placeholder for piped input lines\n")
-		fmt.Fprintf(os.Stderr, "  Template: use 'command%%%%' to transform the value (e.g. basename%%%%)\n")
+	if len(entries) == 0 {
+		usage(os.Stderr)
 		os.Exit(1)
 	}
 
-	entries, err := ParseEntries(commands)
-	if err != nil {
+	if err := CheckUniqueTitles(entries); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
 	r := NewRunner(entries, os.Stdout, streamOutput)
+	r.plain = !term.IsTerminal(int(os.Stdout.Fd()))
 
 	if !r.Run() {
+		if slices.Contains(r.Statuses, StatusKilled) {
+			os.Exit(130) // interrupted, like other tools on Ctrl-C
+		}
 		os.Exit(1)
 	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintf(w, "Usage: choir [-o|--output] [-t|--template <template>] <[title::]command1> ...\n")
+	fmt.Fprintf(w, "  Template: use '%%%%' as placeholder for piped input lines\n")
+	fmt.Fprintf(w, "  Template: use '{command}%%%%' to transform the value (e.g. {basename}%%%%)\n")
 }
 
 func readStdinLines() ([]string, error) {
