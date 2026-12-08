@@ -81,30 +81,49 @@ func ExpandTemplate(template string, lines []string) ([]Entry, error) {
 	}
 	var result []Entry
 	for _, line := range lines {
-		title := line
+		title := strings.TrimSpace(line)
 		if hasTitle {
 			t, err := expandPlaceholders(titleTemplate, line, false)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("input line %q: %w", line, err)
 			}
 			title = strings.TrimSpace(t)
 		}
+		if title == "" {
+			return nil, fmt.Errorf("input line %q expands to an empty title", line)
+		}
 		cmd, err := expandPlaceholders(cmdTemplate, line, true)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("input line %q: %w", line, err)
 		}
-		result = append(result, Entry{Title: title, Command: strings.TrimSpace(cmd)})
+		cmd = strings.TrimSpace(cmd)
+		if cmd == "" {
+			return nil, fmt.Errorf("input line %q expands to an empty command", line)
+		}
+		result = append(result, Entry{Title: title, Command: cmd})
 	}
 	return result, nil
 }
 
 // ParseEntry parses a command argument, extracting an optional title.
 // Only the first "::" splits, so "T::perl -MData::Dumper" keeps its command.
-func ParseEntry(arg string) Entry {
+func ParseEntry(arg string) (Entry, error) {
 	if title, cmd, ok := strings.Cut(arg, TitleSeparator); ok {
-		return Entry{Title: strings.TrimSpace(title), Command: strings.TrimSpace(cmd)}
+		title = strings.TrimSpace(title)
+		cmd = strings.TrimSpace(cmd)
+		if title == "" {
+			return Entry{}, fmt.Errorf("entry %q has an empty title", arg)
+		}
+		if cmd == "" {
+			return Entry{}, fmt.Errorf("entry %q has an empty command", arg)
+		}
+		return Entry{Title: title, Command: cmd}, nil
 	}
-	return Entry{Title: arg, Command: arg}
+	command := strings.TrimSpace(arg)
+	if command == "" {
+		return Entry{}, fmt.Errorf("entry %q has an empty command", arg)
+	}
+	return Entry{Title: command, Command: command}, nil
 }
 
 // CheckUniqueTitles returns an error if two entries share a title.

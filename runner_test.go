@@ -138,7 +138,10 @@ func TestLongLineDoesNotHang(t *testing.T) {
 // --- Title parsing tests ---
 
 func TestParseEntryWithTitle(t *testing.T) {
-	e := ParseEntry("Build::make build")
+	e, err := ParseEntry("Build::make build")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if e.Title != "Build" {
 		t.Fatalf("expected title 'Build', got %q", e.Title)
 	}
@@ -148,7 +151,10 @@ func TestParseEntryWithTitle(t *testing.T) {
 }
 
 func TestParseEntryWithoutTitle(t *testing.T) {
-	e := ParseEntry("make build")
+	e, err := ParseEntry("make build")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if e.Title != "make build" {
 		t.Fatalf("expected title 'make build', got %q", e.Title)
 	}
@@ -158,7 +164,10 @@ func TestParseEntryWithoutTitle(t *testing.T) {
 }
 
 func TestParseEntryTitleTrimmed(t *testing.T) {
-	e := ParseEntry("  Build  ::  make build  ")
+	e, err := ParseEntry("  Build  ::  make build  ")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if e.Title != "Build" {
 		t.Fatalf("expected trimmed title 'Build', got %q", e.Title)
 	}
@@ -167,20 +176,32 @@ func TestParseEntryTitleTrimmed(t *testing.T) {
 	}
 }
 
+func mustParseEntry(t *testing.T, arg string) Entry {
+	t.Helper()
+	e, err := ParseEntry(arg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return e
+}
+
 func TestCheckUniqueTitles(t *testing.T) {
-	if CheckUniqueTitles([]Entry{ParseEntry("Build::make"), ParseEntry("Build::go build")}) == nil {
+	if CheckUniqueTitles([]Entry{mustParseEntry(t, "Build::make"), mustParseEntry(t, "Build::go build")}) == nil {
 		t.Fatal("expected error for duplicate titles")
 	}
-	if CheckUniqueTitles([]Entry{ParseEntry("make build"), ParseEntry("make build")}) == nil {
+	if CheckUniqueTitles([]Entry{mustParseEntry(t, "make build"), mustParseEntry(t, "make build")}) == nil {
 		t.Fatal("expected error for duplicate implicit titles")
 	}
-	if err := CheckUniqueTitles([]Entry{ParseEntry("Build::make"), ParseEntry("Test::go test")}); err != nil {
+	if err := CheckUniqueTitles([]Entry{mustParseEntry(t, "Build::make"), mustParseEntry(t, "Test::go test")}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
 func TestParseEntryOnlyFirstSeparatorSplits(t *testing.T) {
-	e := ParseEntry("Dump::perl -MData::Dumper -e 1")
+	e, err := ParseEntry("Dump::perl -MData::Dumper -e 1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if e.Title != "Dump" || e.Command != "perl -MData::Dumper -e 1" {
 		t.Fatalf("unexpected entry: %+v", e)
 	}
