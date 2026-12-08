@@ -7,7 +7,9 @@ Choir is Unix-only (macOS/Linux). It uses process groups and pseudo-terminals.
 ## Installation
 
 ```bash
-go install github.com/aarjomandkhah/choir@latest
+git clone https://github.com/Ajibaji/choir.git
+cd choir
+go install .
 ```
 
 Or build locally:
@@ -59,11 +61,11 @@ Output lines are labelled with colour-coded command titles and displayed in real
 
 For `-o`, choir gives each command a pseudo-terminal (pty) sized to the output column. The pty is resized when the terminal window changes. If no pty is available, choir falls back to pipes.
 
-Command stdin is not the pty. It is `/dev/null`, so prompts fail instead of hanging. A command that needs the terminal size should read the output side of the pty with `stty size <&1` (for example, `stty size <&1`), not stdin.
+Command stdin is not the pty. It is `/dev/null`, so prompts fail instead of hanging. A command that needs the terminal size should read it from the pty on stdout, `stty size <&1`, not from stdin. `tput cols` works as is.
 
 ### Escape and Colour Handling
 
-Control and escape sequences in output are stripped. When `-o` is used in a terminal, SGR colour sequences are kept. On a pipe or redirected output, no terminal escape sequences or colour are emitted.
+Control and escape sequences in output (stdout and stderr) are stripped, and a carriage return keeps only the text after it, so progress bars show their last state. When stdout is a terminal, SGR colour sequences are kept. On a pipe or redirected output, no terminal escape sequences or colour are emitted.
 
 ### Templates
 
@@ -112,7 +114,7 @@ Lint                                              ⠹
 
 - Commands are listed with their status on the right
 - Long titles are cut to fit the column
-- Status indicators: spinner (running), ✅️ (success), ❌ (failure)
+- Status indicators: spinner (running), ✅️ (success), ❌ (failure), ☠️ (killed by a signal)
 - Output labels are padded and colour-coded per command
 - The display overwrites in place; scrollback contains only the final state
 - When stdout is not a terminal, output lines are printed whole and without colour as they arrive, and the status list is printed once at the end
